@@ -40,6 +40,7 @@
       overflow-wrap: anywhere;
     }
     header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    header > button { flex-shrink: 0; white-space: nowrap; }
     h2 { margin: 0; font-size: 17px; }
     p { margin: 8px 0; }
     .detail { color: #45576a; }
