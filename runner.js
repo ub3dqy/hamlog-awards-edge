@@ -9,6 +9,7 @@
   const maxPreparedBytes = 96 * 1024 * 1024;
   const maxRetainedIssuedBytes = 256 * 1024 * 1024;
   const maxRetryDelay = 30_000;
+  const {get: getFormat} = globalThis.hamlogCertificateFormat;
   const sessions = new Map();
   let current;
   let operation;
@@ -141,7 +142,7 @@
     const button = element(row, 'button', `Собрать часть ${part.number} заново`);
     button.type = 'button';
     button.disabled = Boolean(operation);
-    button.addEventListener('click', () => run('download', current.callsign, part));
+    button.addEventListener('click', () => run('download', current.callsign, part, undefined, {format: current.format.id}));
   }
 
   function retainIssuedPart(state, part, url, size) {
@@ -158,8 +159,9 @@
     return showIssuedPart(state, part);
   }
 
-  function selectCallsign(callsign) {
-    if (current?.callsign === callsign) return;
+  function selectSession(callsign, format) {
+    const key = `${callsign}:${format.id}`;
+    if (current?.key === key) return;
     if (current) {
       const fileUrl = panel?.save.getAttribute('href');
       if (fileUrl) setTimeout(() => URL.revokeObjectURL(fileUrl), 60_000);
@@ -169,15 +171,15 @@
       for (const item of current.downloads.values()) item.row = undefined;
       if (!current.downloads.size && !current.pendingRun?.visited.size &&
           (!current.issuedDownload || current.issuedDownload.finished)) {
-        sessions.delete(current.callsign);
+        sessions.delete(current.key);
       }
     }
-    current = sessions.get(callsign) ?? {
-      callsign,
+    current = sessions.get(key) ?? {
+      key, callsign, format,
       fileTag: globalThis.hamlogCallsign.fileTag(callsign),
       downloads: new Map()
     };
-    sessions.set(callsign, current);
+    sessions.set(key, current);
   }
 
   function showPanel() {
@@ -191,7 +193,7 @@
       const box = element(shadow, 'aside', '', 'panel');
       box.setAttribute('aria-label', `Дипломы HAMLOG для ${current.callsign}`);
       const header = element(box, 'header');
-      element(header, 'h2', `Дипломы HAMLOG · ${current.callsign}`);
+      element(header, 'h2', `Дипломы HAMLOG · ${current.callsign} · ${current.format.label}`);
       const action = element(header, 'button', 'Закрыть');
       action.type = 'button';
       action.addEventListener('click', () => {
@@ -350,7 +352,7 @@
 
   function filename(value) {
     const sanitized = String(value ?? '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().replace(/[. ]+$/, '');
-    if (!sanitized) return `HAMLOG-${current.fileTag}-диплом.pdf`;
+    if (!sanitized) return `HAMLOG-${current.fileTag}-диплом.${current.format.id}`;
     return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(sanitized) ? `_${sanitized}` : sanitized;
   }
 
@@ -410,6 +412,7 @@
   async function sendDownloads(files, issuedState, restoredPart, progress) {
     if (!files.size) return false;
     const isArchive = files.size > 1;
+    const {format} = current;
     const partNumber = restoredPart?.number ?? (issuedState ? issuedState.parts.length + 1 : undefined);
     let file;
     let url;
@@ -419,9 +422,10 @@
       if (isArchive) {
         const date = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Europe/Moscow'}).format(new Date());
         const suffix = partNumber ? `-part-${partNumber}` : '';
+        const formatSuffix = format.id === 'jpg' ? '-JPG' : '';
         file = {
           blob: await globalThis.hamlogCertificateArchive.create(certificates),
-          filename: `HAMLOG-${current.fileTag}-${date}${suffix}.zip`
+          filename: `HAMLOG-${current.fileTag}-${date}${formatSuffix}${suffix}.zip`
         };
       }
       url = URL.createObjectURL(file.blob);
@@ -435,7 +439,7 @@
     let link;
     if (issuedState) {
       const part = restoredPart ?? {
-        number: partNumber, keys: [...files.keys()], filename: file.filename, type: isArchive ? 'ZIP' : 'PDF'
+        number: partNumber, keys: [...files.keys()], filename: file.filename, type: isArchive ? 'ZIP' : format.label
       };
       if (progress) {
         let saved;
@@ -458,7 +462,7 @@
       const previousLink = panel.save;
       const previousUrl = previousLink.getAttribute('href');
       link.className = 'save';
-      link.textContent = isArchive ? 'Скачать последний ZIP-архив' : 'Скачать последний PDF';
+      link.textContent = isArchive ? 'Скачать последний ZIP-архив' : `Скачать последний ${format.label}`;
       previousLink.replaceWith(link);
       panel.save = link;
       if (previousUrl) setTimeout(() => URL.revokeObjectURL(previousUrl), 60_000);
@@ -545,7 +549,7 @@
 
   function showDownloadResult({saved, count}) {
     if (saved) {
-      panel.detail.textContent += count === 1 ? ' PDF готов к скачиванию.' : ' ZIP-архив готов к скачиванию.';
+      panel.detail.textContent += count === 1 ? ` ${current.format.label} готов к скачиванию.` : ' ZIP-архив готов к скачиванию.';
     }
     if (current.moreFiles) {
       panel.detail.textContent += ' Остальные дипломы доступны по ссылкам ниже. Для следующей части снова нажмите «Получить и скачать новые».';
@@ -689,7 +693,7 @@
     if (!keys.length) return;
 
     const {retry} = panel;
-    const {callsign} = current;
+    const {callsign, format} = current;
     retry.hidden = false;
     retry.disabled = true;
     retry.onclick = async () => {
@@ -699,7 +703,7 @@
         if (job.progressToken) {
           await globalThis.hamlogIssuedProgress.send('retry', {token: job.progressToken, keys});
         } else {
-          run('download', callsign, undefined, undefined, {retryKeys: keys});
+          run('download', callsign, undefined, undefined, {retryKeys: keys, format: format.id});
         }
       } catch (error) {
         panel.status.textContent = explain(error, 'Откройте расширение и снова нажмите «Скачать выданные».');
@@ -871,7 +875,7 @@
     }
   }
 
-  function run(mode, value, part, progressToken, {skipIssued = false, retryKeys} = {}) {
+  function run(mode, value, part, progressToken, {skipIssued = false, retryKeys, format: formatName} = {}) {
     if (mode !== 'scan' && mode !== 'claim' && mode !== 'download') return {ok: false};
     if (operation) {
       showPanel();
@@ -879,17 +883,18 @@
     }
     const callsign = globalThis.hamlogCallsign?.normalize?.(value);
     if (!callsign) return {ok: false};
-    selectCallsign(callsign);
+    const format = getFormat(formatName);
+    selectSession(callsign, format);
     if (part && (mode !== 'download' || !current.issuedDownload?.parts.includes(part))) return {ok: false};
     showPanel();
-    const site = globalThis.hamlogSite?.create?.(callsign);
+    const site = globalThis.hamlogSite?.create?.(callsign, format.id);
     const issuedProgress = globalThis.hamlogIssuedProgress;
     if (!site || !issuedProgress) {
       panel.status.textContent = 'Расширение не готово к работе в этой вкладке.';
       return {ok: false};
     }
 
-    const progress = progressToken && issuedProgress.connect(progressToken);
+    const progress = progressToken && issuedProgress.connect(progressToken, format.id);
     const job = {
       mode, controller: new AbortController(), stopping: false, progress, progressToken,
       skipIssued, retryKeys: retryKeys && new Set(retryKeys)

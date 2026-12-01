@@ -3,11 +3,12 @@
 
   const api = globalThis.browser ?? globalThis.chrome;
   const {access, messageType, origin, maxPartBytes, maxPartFiles, encode, decode, operationLock} = globalThis.hamlogIssuedProgress;
+  const {get: getFormat} = globalThis.hamlogCertificateFormat;
   const protocol = new URL(origin).protocol;
   const awardsPage = origin + '/account/awards.php';
   const activeKey = 'hamlog-issued-task';
   const alarmName = 'hamlog-issued-recovery';
-  const scripts = ['callsign.js', 'site-adapter.js', 'certificate-archive.js', 'issued-progress.js', 'runner.js'];
+  const scripts = ['callsign.js', 'certificate-format.js', 'site-adapter.js', 'certificate-archive.js', 'issued-progress.js', 'runner.js'];
   let database;
   let previous = Promise.resolve();
   let workingPort;
@@ -56,6 +57,11 @@
 
   async function progressFor(callsign) {
     return await read('progress', store => store.get(callsign)) ?? {callsign, parts: []};
+  }
+
+  function storageKey(task) {
+    // Keep the PDF records and staged files from releases that only offered PDF.
+    return getFormat(task.format).id === 'pdf' ? task.callsign : `${task.callsign}:jpg`;
   }
 
   function listFiles(callsign) {
@@ -132,13 +138,13 @@
     };
   }
 
-  async function stage(callsign, {key, filename, data}) {
-    if (!validKey(key) || !validFilename(filename, 'pdf')) throw new Error('Invalid certificate');
+  async function stage(callsign, {key, filename, data}, format) {
+    if (!validKey(key) || !validFilename(filename, format.id)) throw new Error('Invalid certificate');
     const files = await listFiles(callsign);
     if (files.some(file => file.key === key)) return;
-    const blob = decode(data);
+    const blob = decode(data, format.id);
     const size = files.reduce((total, file) => total + file.blob.size, 0);
-    // One extra PDF can be held over for the next archive.
+    // One extra certificate can be held over for the next archive.
     if (files.length >= maxPartFiles + 1 || size > maxPartBytes) {
       throw new Error('Download buffer is full');
     }
@@ -152,14 +158,15 @@
     return {filename: file.filename, data: await encode(file.blob)};
   }
 
-  async function save(progress, {part, url}) {
+  async function save(progress, {part, url}, format) {
     if (progress.flight || !Array.isArray(part?.keys) || part.keys.length < 1 || part.keys.length > maxPartFiles ||
         !part.keys.every(validKey) || new Set(part.keys).size !== part.keys.length ||
         part.number !== progress.parts.length + 1 || typeof url !== 'string' ||
         !url.startsWith('blob:' + origin + '/') || !/^[a-f0-9-]{36}$/i.test(url.slice(('blob:' + origin + '/').length))) {
       throw new Error('Invalid archive request');
     }
-    const type = part.keys.length === 1 ? 'PDF' : 'ZIP';
+    const isArchive = part.keys.length > 1;
+    const type = isArchive ? 'ZIP' : format.label;
     if (part.type !== type || !validFilename(part.filename, type.toLowerCase())) throw new Error('Invalid archive name');
     const staged = new Map((await listFiles(progress.callsign)).map(file => [file.key, file]));
     const files = part.keys.map(key => staged.get(key));
@@ -171,7 +178,7 @@
     const fromBackground = typeof URL.createObjectURL === 'function';
     let source = url;
     if (fromBackground) {
-      const blob = type === 'PDF' ? files[0].blob : await globalThis.hamlogCertificateArchive.create(files);
+      const blob = isArchive ? await globalThis.hamlogCertificateArchive.create(files) : files[0].blob;
       source = URL.createObjectURL(blob);
     }
     progress.flight = {url: source, fromBackground, part};
@@ -182,7 +189,7 @@
       if (fromBackground) URL.revokeObjectURL(source);
       throw error;
     }
-    // A declined or interrupted save leaves the prepared PDFs available for another attempt.
+    // A declined or interrupted save leaves the prepared files available for another attempt.
     await api.downloads.download({url: source, filename: part.filename, conflictAction: 'uniquify'}).catch(() => {});
     return reconcile(progress);
   }
@@ -192,9 +199,9 @@
     const [injection] = await api.scripting.executeScript({target, files: scripts});
     if (injection?.error) throw new Error('Could not load the HAMLOG panel');
     const [execution] = await api.scripting.executeScript({
-      target, args: [task.callsign, task.token, task.retryKeys ?? null],
-      func: (callsign, token, retryKeys) => {
-        const job = globalThis.hamlogAwards?.run('download', callsign, undefined, token, {retryKeys});
+      target, args: [task.callsign, task.token, task.retryKeys ?? null, getFormat(task.format).id],
+      func: (callsign, token, retryKeys, format) => {
+        const job = globalThis.hamlogAwards?.run('download', callsign, undefined, token, {retryKeys, format});
         if (!job?.ok) return 'unavailable';
         return job.busy && !job.resumable ? 'busy' : 'started';
       }
@@ -214,17 +221,17 @@
     }
   }
 
-  async function launch(tabId, retryKeys, expectedCallsign) {
-    const {callsign: selected} = await api.storage.local.get('callsign');
+  async function launch(tabId, {callsign: selected, format: formatName}, retryKeys) {
     const callsign = globalThis.hamlogCallsign.normalize(selected);
+    const format = getFormat(formatName).id;
     const tab = await findTab(tabId);
-    if (!callsign || (expectedCallsign && expectedCallsign !== callsign) ||
-        !isHamlogTab(tab) || !await api.permissions.contains(access)) throw new Error('Invalid download context');
+    if (!callsign || !isHamlogTab(tab) || !await api.permissions.contains(access)) throw new Error('Invalid download context');
     const current = await activeTask();
     if (current?.active) {
-      if (current.callsign !== callsign) {
-        const error = new Error('Another callsign has an active download');
-        error.userMessage = 'Сначала остановите скачивание для предыдущего позывного во вкладке HAMLOG.';
+      const previousFormat = getFormat(current.format);
+      if (current.callsign !== callsign || previousFormat.id !== format) {
+        const error = new Error('Another download is active');
+        error.userMessage = `Сначала остановите скачивание ${previousFormat.label} для ${current.callsign} во вкладке HAMLOG.`;
         throw error;
       }
       const owner = await findTab(current.tabId);
@@ -237,7 +244,7 @@
         return;
       }
     }
-    const task = {callsign, tabId, token: crypto.randomUUID(), active: true};
+    const task = {callsign, format, tabId, token: crypto.randomUUID(), active: true};
     if (retryKeys) task.retryKeys = retryKeys;
     await setTask(task);
     try {
@@ -294,7 +301,7 @@
   }
 
   async function dispatch(message, sender) {
-    if (message.action === 'launch' && sender.url === api.runtime.getURL('popup.html')) return launch(message.tabId);
+    if (message.action === 'launch' && sender.url === api.runtime.getURL('popup.html')) return launch(message.tabId, message);
     const task = await activeTask();
     if (!task || message.token !== task.token || sender.tab?.id !== task.tabId ||
         sender.tab.incognito || sender.frameId !== 0 || !isHamlog(sender.url) ||
@@ -306,13 +313,15 @@
       if (task.active || !Array.isArray(keys) || !keys.length || !keys.every(validKey)) {
         throw new Error('Invalid download retry');
       }
-      return launch(task.tabId, [...new Set(keys)], task.callsign);
+      return launch(task.tabId, task, [...new Set(keys)]);
     }
     if (message.action === 'deactivate') {
       await setTask({...task, active: false});
       return;
     }
-    const progress = await progressFor(task.callsign);
+    const callsign = storageKey(task);
+    const format = getFormat(task.format);
+    const progress = await progressFor(callsign);
     switch (message.action) {
       case 'poll': {
         const result = await reconcile(progress);
@@ -320,9 +329,9 @@
         return progress.parts.length >= message.partNumber ? 'complete' : 'interrupted';
       }
       case 'load': return load(progress, message.keys, message.complete);
-      case 'stage': return stage(task.callsign, message);
-      case 'file': return readFile(task.callsign, message.key);
-      case 'save': return save(progress, message);
+      case 'stage': return stage(callsign, message, format);
+      case 'file': return readFile(callsign, message.key);
+      case 'save': return save(progress, message, format);
       default: throw new Error('Unknown download request');
     }
   }
@@ -331,7 +340,7 @@
     if (delta.state?.current !== 'complete') return;
     void queue(async () => {
       const task = await activeTask();
-      if (task) await reconcile(await progressFor(task.callsign));
+      if (task) await reconcile(await progressFor(storageKey(task)));
     }).catch(() => {});
   }
 

@@ -7,6 +7,8 @@
     <link rel="stylesheet" href="popup.css">
     <link rel="stylesheet" href="options.css">
     <script src="callsign.js" defer></script>
+    <script src="certificate-format.js" defer></script>
+    <script src="account-context.js" defer></script>
     <script src="updates.js" defer></script>
     <script src="options.js" defer></script>
   </head>
@@ -14,9 +16,19 @@
     <main>
       <h1>Настройки дипломов HAMLOG</h1>
       <form novalidate>
-        <label for="callsign">Позывной</label>
-        <input type="text" id="callsign" name="callsign" maxlength="64" required autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="callsign-help save-status" disabled>
-        <p id="callsign-help">Введите позывной из вашего кабинета HAMLOG. Например, RA3AA, RA3AA/P или UA 9821SWL.</p>
+        <p id="account-status" role="status">Проверяю кабинет HAMLOG…</p>
+        <a id="account-link" target="_blank" rel="noopener noreferrer" hidden>Войти на HAMLOG</a>
+        <details id="manual-callsign" hidden>
+          <summary>Указать позывной вручную</summary>
+          <label for="callsign">Позывной из раздела «Мои позывные»</label>
+          <input type="text" id="callsign" name="callsign" maxlength="64" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="callsign-help save-status" disabled>
+          <p id="callsign-help">Резервный вариант, если HAMLOG не определит текущий позывной. Для работы нужен вход в кабинет.</p>
+        </details>
+        <label for="certificate-format">Формат дипломов</label>
+        <select id="certificate-format" name="certificate-format" disabled>
+          <option value="pdf">PDF</option>
+          <option value="jpg">JPG</option>
+        </select>
         <button type="submit" id="save" disabled>Сохранить</button>
         <p id="save-status" role="status" aria-live="polite">Загружаю настройки…</p>
       </form>

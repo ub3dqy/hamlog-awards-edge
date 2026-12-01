@@ -18,7 +18,7 @@
   font-weight: 600;
 }
 
-#callsign {
+#callsign, #certificate-format {
   box-sizing: border-box;
   width: min(100%, 240px);
   border: 1px solid var(--muted);
@@ -27,8 +27,16 @@
   background: var(--background);
   color: var(--text);
   font: inherit;
-  text-transform: uppercase;
 }
+
+#callsign { text-transform: uppercase; }
+#certificate-format { width: auto; margin: 0 8px 0 0; }
+
+#account-status { margin-bottom: 6px; }
+#account-link { color: var(--button); }
+#manual-callsign { margin: 8px 0 16px; }
+#manual-callsign summary { cursor: pointer; }
+#manual-callsign label, label[for="certificate-format"] { margin-top: 16px; }
 
 #callsign[aria-invalid="true"] {
   border-color: var(--focus);

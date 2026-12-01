@@ -5,7 +5,7 @@
   const access = {permissions: ['downloads'], origins: [origin + '/*']};
   const messageType = 'hamlog-issued-download';
   const operationLock = 'hamlog-awards-operation';
-  const maxPdfBytes = 24 * 1024 * 1024;
+  const {get: getFormat, matches, maxBytes} = globalThis.hamlogCertificateFormat;
   const maxPartBytes = 96 * 1024 * 1024;
   const maxPartFiles = 100;
 
@@ -28,15 +28,21 @@
     return parts.join('');
   }
 
-  function decode(data) {
-    if (typeof data !== 'string' || data.length > 4 * Math.ceil(maxPdfBytes / 3)) {
+  function decode(data, formatName) {
+    if (typeof data !== 'string' || data.length > 4 * Math.ceil(maxBytes / 3)) {
       throw new Error('Invalid certificate size');
     }
     const text = atob(data);
-    if (!text.startsWith('%PDF-') || text.length > maxPdfBytes) throw new Error('Invalid certificate');
+    if (text.length > maxBytes) throw new Error('Invalid certificate size');
     const bytes = new Uint8Array(text.length);
     for (let index = 0; index < text.length; index++) bytes[index] = text.charCodeAt(index);
-    return new Blob([bytes], {type: 'application/pdf'});
+    const format = getFormat(formatName);
+    if (!matches(bytes, format.prefix) || (format.suffix &&
+        (bytes.length < format.prefix.length + format.suffix.length ||
+         !matches(bytes.subarray(-format.suffix.length), format.suffix)))) {
+      throw new Error('Invalid certificate');
+    }
+    return new Blob([bytes], {type: format.mime});
   }
 
   async function key(value) {
@@ -55,7 +61,7 @@
     return reply.value;
   }
 
-  function connect(token) {
+  function connect(token, format) {
     const request = (action, details) => send(action, {...details, token});
     async function settle(result, partNumber) {
       while (result === 'pending') {
@@ -71,7 +77,7 @@
       },
       async file(key) {
         const entry = await request('file', {key});
-        return {filename: entry.filename, blob: decode(entry.data)};
+        return {filename: entry.filename, blob: decode(entry.data, format)};
       },
       async stage(key, file) {
         await request('stage', {key, filename: file.filename, data: await encode(file.blob)});

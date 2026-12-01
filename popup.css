@@ -134,6 +134,8 @@ button:disabled {
   color: var(--button);
 }
 
+#account-login { color: var(--button); }
+
 .credits {
   display: flex;
   flex-wrap: wrap;

@@ -1,7 +1,7 @@
 "use strict";
 
 if (typeof importScripts === "function") {
-  importScripts("updates.js", "callsign.js", "issued-progress.js", "issued-service.js");
+  importScripts("updates.js", "callsign.js", "certificate-format.js", "issued-progress.js", "issued-service.js");
 }
 
 const extensionApi = globalThis.browser ?? globalThis.chrome;

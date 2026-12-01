@@ -4,12 +4,12 @@
   if (globalThis.hamlogSite) return;
 
   const origin = 'https://hamlog.online';
+  const accountHome = '/account/';
   const account = '/account/awards.php';
   const myCallsigns = '/account/calls.php';
   const downloadPath = '/dl.php';
   const pageSize = 100;
-  const maxPdfBytes = 24 * 1024 * 1024;
-  const pdfMagic = [0x25, 0x50, 0x44, 0x46, 0x2d];
+  const {get: getFormat, matches: matchesFormat, maxBytes: maxCertificateBytes} = globalThis.hamlogCertificateFormat;
   const specialRoutes = new Set([
     '/account/dxcc.php', '/account/usaca.php', '/account/was.php',
     '/13col/', '/gb/', '/helvetia/info.php', '/icd/', '/idd/', '/krv/hunter2025/',
@@ -102,7 +102,9 @@
           response.status === 503, retryAfterDelay(response));
       }
       if (response.status === 401 || response.status === 403) {
-        throw stop('HAMLOG не подтвердил доступ. Проверьте, что вы вошли в кабинет.');
+        const error = stop('HAMLOG не подтвердил доступ. Проверьте, что вы вошли в кабинет.');
+        error.authRequired = true;
+        throw error;
       }
       if (response.type === 'opaqueredirect' || response.redirected) {
         const error = siteError('HAMLOG перенаправил запрос. Откройте страницу вручную.');
@@ -125,27 +127,60 @@
     return request(path, signal, {}, async (response) => parse(await response.text()));
   }
 
+  function hasSession(root) {
+    const indicator = root.querySelector('a[href$="/account/logout.php"], a[href="logout.php"]');
+    return localUrl(indicator?.getAttribute('href'), origin + accountHome)?.pathname === '/account/logout.php';
+  }
+
   function signedIn(root) {
-    const sessionIndicator = root.querySelector('a[href$="/account/logout.php"], a[href="logout.php"]');
-    if (!sessionIndicator) throw stop('Войдите в свой кабинет HAMLOG и повторите.');
+    if (!hasSession(root)) throw stop('Войдите в свой кабинет HAMLOG и повторите.');
   }
 
   function matchesCallsign(node, callsign) {
     return globalThis.hamlogCallsign.normalize(node?.textContent) === callsign;
   }
 
-  function isActiveCallsign(root, callsign) {
-    const stationLinks = [...root.querySelectorAll('a[href*="outboundqsl.php"]')];
-    return stationLinks.some((anchor) => matchesCallsign(anchor, callsign));
+  const currentStations = '#current-md .calls-table';
+  const pastStations = '#pasted-md .calls-table';
+
+  function onlyCallsign(nodes) {
+    const {normalize} = globalThis.hamlogCallsign;
+    const callsigns = new Set([...nodes].map(node => normalize(label(node))).filter(Boolean));
+    return callsigns.size === 1 ? callsigns.values().next().value : null;
+  }
+
+  function currentCallsign(root) {
+    const links = [...root.querySelectorAll('.account-call-status a[href]')].filter(link =>
+      localUrl(link.getAttribute('href'), origin + accountHome)?.pathname === '/account/outboundqsl.php');
+    return onlyCallsign(links);
+  }
+
+  async function readAccount(signal) {
+    let root;
+    try {
+      root = await page(accountHome, signal);
+    } catch (error) {
+      if (error.authRequired || error.redirected) return {signedIn: false, callsign: null};
+      throw error;
+    }
+    if (!hasSession(root)) return {signedIn: false, callsign: null};
+
+    const selected = currentCallsign(root);
+    if (selected) return {signedIn: true, callsign: selected};
+
+    const stations = await page(myCallsigns, signal);
+    if (!hasSession(stations)) return {signedIn: false, callsign: null};
+    return {signedIn: true, callsign: onlyCallsign(
+      stations.querySelectorAll(`${currentStations} tbody td:first-child .callsign-label`))};
   }
 
   async function accountPage(callsign, signal) {
     const root = await page(account, signal);
     signedIn(root);
-    if (!isActiveCallsign(root, callsign)) {
+    if (currentCallsign(root) !== callsign) {
       const stations = await page(myCallsigns, signal);
       signedIn(stations);
-      const tables = '#current-md .calls-table, #pasted-md .calls-table';
+      const tables = `${currentStations}, ${pastStations}`;
       if (!stations.querySelector(tables)) throw stop('HAMLOG не показал раздел «Мои позывные».');
       const names = stations.querySelectorAll(`:is(${tables}) tbody td:first-child .callsign-label`);
       if (![...names].some((name) => matchesCallsign(name, callsign))) {
@@ -339,7 +374,7 @@
     return result;
   }
 
-  function downloadForm(root, url) {
+  function downloadForm(root, url, format) {
     const main = root.querySelector('main');
     const headings = [...main?.querySelectorAll('h1,h2,h3,h4,h5,h6') || []];
     if (!headings.some((heading) => /^(скачать бесплатный диплом|download (?:your )?free (?:award|certificate))$/i.test(label(heading)))) {
@@ -354,24 +389,26 @@
     }
     const name = form.querySelector('input[type="text"][name="name"]');
     const csrf = form.querySelector('input[type="hidden"][name="csrf-download"]');
-    const format = form.querySelector('input[type="radio"][name="format"][value="pdf"]');
-    if (!name?.getAttribute('value')?.trim() || !csrf?.getAttribute('value') || !format ||
-        [name, csrf, format].some((field) => field.hasAttribute('disabled'))) {
-      throw siteError('Не найдены данные для загрузки PDF с HAMLOG.');
+    const choice = form.querySelector(`input[type="radio"][name="format"][value="${format.id}"]:not(:disabled)`);
+    if (!choice) throw siteError(`HAMLOG не предлагает ${format.label} для этого диплома.`);
+    if (!name?.getAttribute('value')?.trim() || !csrf?.getAttribute('value') ||
+        [name, csrf].some(field => field.matches(':disabled'))) {
+      throw siteError('Не найдены данные для загрузки диплома с HAMLOG.');
     }
-    return new URLSearchParams({ name: name.getAttribute('value'), 'csrf-download': csrf.getAttribute('value'), format: 'pdf' });
+    return new URLSearchParams({ name: name.getAttribute('value'), 'csrf-download': csrf.getAttribute('value'), format: format.id });
   }
 
-  async function readPdf(response) {
+  async function readCertificateBlob(response, format) {
     const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
     const expectedSize = Number(response.headers.get('content-length'));
-    if (type !== 'application/pdf' || !response.body || expectedSize > maxPdfBytes) {
-      throw siteError('HAMLOG не вернул PDF диплома допустимого размера.');
+    if (type !== format.mime || !response.body || expectedSize > maxCertificateBytes) {
+      throw siteError(`HAMLOG не вернул ${format.label} диплома допустимого размера.`);
     }
 
     const reader = response.body.getReader();
     const slices = [];
-    const prefix = new Uint8Array(pdfMagic.length);
+    const prefix = new Uint8Array(format.prefix.length);
+    const invalid = () => siteError(`Скачанный файл не прошёл проверку ${format.label}.`);
     let size = 0;
     try {
       for (;;) {
@@ -379,13 +416,11 @@
         if (done) break;
         const previousSize = size;
         size += value.byteLength;
-        if (size > maxPdfBytes) throw siteError('Размер PDF диплома превышает допустимый предел.');
+        if (size > maxCertificateBytes) throw siteError('Размер файла диплома превышает допустимый предел.');
         if (previousSize < prefix.length) {
           const length = Math.min(value.byteLength, prefix.length - previousSize);
-          for (let index = 0; index < length; index++) prefix[previousSize + index] = value[index];
-          if (size >= prefix.length && pdfMagic.some((byte, index) => prefix[index] !== byte)) {
-            throw siteError('Скачанный файл не прошёл проверку PDF.');
-          }
+          prefix.set(value.subarray(0, length), previousSize);
+          if (size >= prefix.length && !matchesFormat(prefix, format.prefix)) throw invalid();
         }
         slices.push(value);
       }
@@ -397,40 +432,45 @@
     }
     const encoding = response.headers.get('content-encoding')?.trim().toLowerCase();
     if (expectedSize > 0 && (!encoding || encoding === 'identity') && size !== expectedSize) {
-      throw retryableError('Загрузка PDF прервалась.');
+      throw retryableError(`Загрузка ${format.label} прервалась.`);
     }
-    if (size < prefix.length) throw siteError('Скачанный файл не прошёл проверку PDF.');
-    return new Blob(slices, { type });
+    if (size < prefix.length) throw invalid();
+    const blob = new Blob(slices, {type});
+    if (format.suffix) {
+      const suffix = new Uint8Array(await blob.slice(-format.suffix.length).arrayBuffer());
+      if (size < prefix.length + suffix.length || !matchesFormat(suffix, format.suffix)) throw invalid();
+    }
+    return blob;
   }
 
-  async function readCertificate(callsign, value, signal) {
+  async function readCertificate(callsign, value, signal, format) {
     const url = certificateUrl(value);
     if (!url) throw siteError('Не удалось подтвердить ссылку на диплом HAMLOG.');
     const root = await page(url, signal);
-    const body = downloadForm(root, url);
+    const body = downloadForm(root, url, format);
     return request(url, signal, { body, referrer: url }, async (response) => {
-      const blob = await readPdf(response);
+      const blob = await readCertificateBlob(response, format);
       const disposition = response.headers.get('content-disposition') || '';
-      const providedName = disposition.match(/\bfilename\s*=\s*"?([A-Z0-9_/-]{1,100}\.pdf)"?(?:;|$)/i)?.[1];
+      const providedName = disposition.match(/\bfilename\s*=\s*"?([A-Z0-9_/-]{1,100})\.(?:pdf|jpe?g)"?(?:;|$)/i)?.[1];
       const tag = globalThis.hamlogCallsign.fileTag(callsign);
       const filename = providedName && globalThis.hamlogCallsign.fileTag(providedName);
       return {
         blob, filename: filename?.toUpperCase().startsWith(`${tag}-`)
-          ? filename : `${tag}-диплом-${crypto.randomUUID()}.pdf`
+          ? `${filename}.${format.id}` : `${tag}-диплом-${crypto.randomUUID()}.${format.id}`
       };
     });
   }
 
-  function create(value) {
+  function create(value, format) {
     const callsign = globalThis.hamlogCallsign.normalize(value);
     if (!callsign) throw stop('Укажите позывной в настройках расширения.');
     return Object.freeze({
       catalog: (signal, options) => catalog(callsign, signal, options),
       owned: async (signal, options) => issuedRows(await accountPage(callsign, signal), callsign, options),
       inspect: (entry, signal, options) => inspect(callsign, entry, signal, options),
-      readCertificate: (url, signal) => readCertificate(callsign, url, signal)
+      readCertificate: (url, signal) => readCertificate(callsign, url, signal, getFormat(format))
     });
   }
 
-  globalThis.hamlogSite = Object.freeze({ create });
+  globalThis.hamlogSite = Object.freeze({ create, readAccount });
 })();

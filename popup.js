@@ -1,7 +1,6 @@
 "use strict";
 
 const extensionApi = globalThis.browser ?? globalThis.chrome;
-const siteOrigin = "https://hamlog.online";
 const scanButton = document.getElementById("scan");
 const claimButton = document.getElementById("claim");
 const skipIssued = document.getElementById("skip-issued");
@@ -9,10 +8,13 @@ const downloadButton = document.getElementById("download");
 const settingsLink = document.getElementById("settings");
 const callsignLine = document.getElementById("callsign");
 const statusLine = document.getElementById("status");
+const accountLogin = document.getElementById("account-login");
 const updateNotice = document.getElementById("update-notice");
 const updateLink = document.getElementById("update-link");
 const updates = globalThis.hamlogUpdates;
 const issued = globalThis.hamlogIssuedProgress;
+const accountContext = globalThis.hamlogAccountContext;
+const { get: getFormat } = globalThis.hamlogCertificateFormat;
 let launchPending = false;
 let currentTab;
 
@@ -23,23 +25,28 @@ function setButtonsEnabled(enabled) {
   downloadButton.disabled = !enabled;
 }
 
-async function getHamlogTab() {
-  const [tab] = await extensionApi.tabs.query({ active: true, currentWindow: true });
-  if (typeof tab?.id !== "number" || !tab.url) return null;
-  return new URL(tab.url).origin === siteOrigin ? tab : null;
-}
-
 async function getContext() {
-  const [{ callsign }, tab] = await Promise.all([extensionApi.storage.local.get("callsign"), getHamlogTab()]);
-  return { callsign: globalThis.hamlogCallsign.normalize(callsign), tab };
+  const [preferences, tab] = await Promise.all([
+    extensionApi.storage.local.get(["callsign", "certificateFormat"]), accountContext.activeTab()
+  ]);
+  const account = tab ? await accountContext.read(tab) : null;
+  const callsign = account?.callsign || globalThis.hamlogCallsign.normalize(preferences.callsign);
+  return { callsign, tab, account, format: getFormat(preferences.certificateFormat) };
 }
 
-function showContext(callsign, tab) {
-  callsignLine.textContent = callsign || "Позывной не задан";
-  if (!callsign) {
-    statusLine.textContent = "Укажите свой позывной в настройках расширения.";
-  } else if (!tab) {
+function showContext({callsign, tab, account, format}) {
+  const ready = Boolean(account?.signedIn && callsign);
+  callsignLine.textContent = ready ? `${callsign} · ${format.label}` : format.label;
+  accountLogin.hidden = ready;
+  accountLogin.href = account?.signedIn ? accountContext.callsignsUrl : accountContext.accountUrl;
+  accountLogin.textContent = account?.signedIn ? "Мои позывные на HAMLOG" : "Открыть кабинет HAMLOG";
+  setButtonsEnabled(ready);
+  if (!tab) {
     statusLine.textContent = "Откройте HAMLOG и войдите в свой кабинет.";
+  } else if (!account?.signedIn) {
+    statusLine.textContent = "Войдите на HAMLOG. Расширение само подставит позывной.";
+  } else if (!callsign) {
+    statusLine.textContent = "Выберите текущий позывной в HAMLOG или укажите его в настройках.";
   } else {
     statusLine.textContent = "Ход работы появится на странице HAMLOG.";
   }
@@ -47,12 +54,11 @@ function showContext(callsign, tab) {
 
 async function initialize() {
   try {
-    const { callsign, tab } = await getContext();
-    currentTab = tab;
-    showContext(callsign, tab);
-    setButtonsEnabled(Boolean(callsign && tab));
-  } catch {
-    statusLine.textContent = "Не удалось прочитать настройки или проверить вкладку. Откройте панель ещё раз.";
+    const context = await getContext();
+    currentTab = context.tab;
+    showContext(context);
+  } catch (error) {
+    statusLine.textContent = error?.userMessage || "Не удалось проверить кабинет. Обновите вкладку HAMLOG и попробуйте ещё раз.";
   }
 }
 
@@ -70,15 +76,17 @@ async function launch(mode) {
       setButtonsEnabled(true);
       return;
     }
-    const { callsign, tab } = await getContext();
-    if (!callsign || !tab) {
-      showContext(callsign, tab);
+    const context = await getContext();
+    const { callsign, tab, account, format } = context;
+    if (!callsign || !tab || !account?.signedIn) {
+      showContext(context);
       return;
     }
     canRetry = true;
-    callsignLine.textContent = callsign;
+    currentTab = tab;
+    callsignLine.textContent = `${callsign} · ${format.label}`;
     if (durable && !tab.incognito) {
-      await issued.send("launch", {tabId: tab.id});
+      await issued.send("launch", {tabId: tab.id, callsign, format: format.id});
       window.close();
       return;
     }
@@ -86,14 +94,14 @@ async function launch(mode) {
     const target = { tabId: tab.id };
     await extensionApi.scripting.executeScript({
       target,
-      files: ["callsign.js", "site-adapter.js", "certificate-archive.js", "issued-progress.js", "runner.js"]
+      files: ["certificate-archive.js", "issued-progress.js", "runner.js"]
     });
     const [{ result }] = await extensionApi.scripting.executeScript({
       target,
-      args: [mode, callsign, skipIssued.checked],
-      func: (operation, selectedCallsign, skipIssued) => {
+      args: [mode, callsign, skipIssued.checked, format.id],
+      func: (operation, selectedCallsign, skipIssued, format) => {
         if (typeof globalThis.hamlogAwards?.run !== "function") return false;
-        return globalThis.hamlogAwards.run(operation, selectedCallsign, undefined, undefined, {skipIssued})?.ok === true;
+        return globalThis.hamlogAwards.run(operation, selectedCallsign, undefined, undefined, {skipIssued, format})?.ok === true;
       }
     });
 

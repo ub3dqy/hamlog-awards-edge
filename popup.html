@@ -6,6 +6,8 @@
     <title>Дипломы HAMLOG</title>
     <link rel="stylesheet" href="popup.css">
     <script src="callsign.js" defer></script>
+    <script src="certificate-format.js" defer></script>
+    <script src="account-context.js" defer></script>
     <script src="updates.js" defer></script>
     <script src="issued-progress.js" defer></script>
     <script src="popup.js" defer></script>
@@ -30,6 +32,7 @@
         <button type="button" id="download" disabled>Скачать выданные</button>
       </div>
       <p id="status" role="status" aria-live="polite">Загружаю настройки…</p>
+      <a id="account-login" target="_blank" rel="noopener noreferrer" hidden>Открыть HAMLOG</a>
       <p id="update-notice" hidden><a id="update-link" href="options.html"></a></p>
       <footer class="credits">
         <span>Разработчик <a id="developer-link" target="_blank" rel="noopener noreferrer">UB3DQY</a></span>
